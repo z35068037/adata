@@ -10,6 +10,7 @@
 
 import threading
 import time
+from urllib.parse import urlparse
 
 import requests
 
@@ -41,6 +42,61 @@ class SunProxy(object):
             del cls._data[key]
 
 
+class RateLimiter(object):
+    _instance_lock = threading.Lock()
+    _instance = None
+    _default_limit = 30
+    _window_seconds = 60
+    _requests = {}
+    _domain_limits = {}
+
+    def __new__(cls, *args, **kwargs):
+        if cls._instance is None:
+            with cls._instance_lock:
+                if cls._instance is None:
+                    cls._instance = super().__new__(cls)
+        return cls._instance
+
+    @classmethod
+    def set_default_limit(cls, limit):
+        cls._default_limit = limit
+
+    @classmethod
+    def set_domain_limit(cls, domain, limit):
+        cls._domain_limits[domain] = limit
+
+    @classmethod
+    def get_domain_limit(cls, domain):
+        return cls._domain_limits.get(domain, cls._default_limit)
+
+    @classmethod
+    def _get_domain(cls, url):
+        parsed = urlparse(url)
+        return parsed.netloc
+
+    @classmethod
+    def acquire(cls, url):
+        domain = cls._get_domain(url)
+        limit = cls.get_domain_limit(domain)
+        now = time.time()
+
+        if domain not in cls._requests:
+            cls._requests[domain] = []
+
+        requests = cls._requests[domain]
+        requests = [t for t in requests if now - t < cls._window_seconds]
+        cls._requests[domain] = requests
+
+        if len(requests) >= limit:
+            wait_time = cls._window_seconds - (now - requests[0])
+            if wait_time > 0:
+                time.sleep(wait_time)
+            requests = [t for t in requests if time.time() - t < cls._window_seconds]
+
+        requests.append(time.time())
+        return True
+
+
 class SunRequests(object):
     def __init__(self, sun_proxy: SunProxy = None) -> None:
         super().__init__()
@@ -58,9 +114,11 @@ class SunRequests(object):
         :param kwargs: 其它 requests 参数，用法相同
         :return: res
         """
-        # 1. 获取设置代理
+        # 1. 频率限制
+        RateLimiter.acquire(url)
+        # 2. 获取设置代理
         proxies = self.__get_proxies(proxies)
-        # 2. 请求数据结果
+        # 3. 请求数据结果
         res = None
         for i in range(times):
             if wait_time:
@@ -88,6 +146,14 @@ class SunRequests(object):
         if is_proxy and ip:
             proxies = {'https': f"http://{ip}", 'http': f"http://{ip}"}
         return proxies
+
+
+def set_rate_limit(limit):
+    RateLimiter.set_default_limit(limit)
+
+
+def set_domain_rate_limit(domain, limit):
+    RateLimiter.set_domain_limit(domain, limit)
 
 
 sun_requests = SunRequests()
